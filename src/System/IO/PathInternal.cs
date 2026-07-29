@@ -18,7 +18,12 @@ internal static class PathInternal
 
 	internal static void SetAccessControl(this FileSystemInfo info, FileSystemSecurity security, AccessControlSections includeSections)
 	{
-		LocalUnsafeAccess(security, info.FullName, includeSections);
+		Persist(security, info.FullName, includeSections);
+	}
+
+	internal static void Persist(this FileSystemSecurity security, string fullName, AccessControlSections includeSections)
+	{
+		LocalUnsafeAccess(security, fullName, includeSections);
 
 		[UnsafeAccessor(UnsafeAccessorKind.Method, Name = "Persist")]
 		static extern void LocalUnsafeAccess(NativeObjectSecurity security, string name, AccessControlSections includeSections);

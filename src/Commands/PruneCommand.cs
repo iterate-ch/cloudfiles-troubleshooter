@@ -1,10 +1,5 @@
-﻿using System.Collections.Immutable;
-using System.IO.Enumeration;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using System.Security.AccessControl;
-
-using Microsoft.Extensions.FileSystemGlobbing;
 
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -13,282 +8,225 @@ using Windows.Storage;
 using Windows.Storage.Provider;
 using Windows.Win32.Storage.CloudFilters;
 using Windows.Win32.Storage.FileSystem;
+using Windows.Win32.System.SystemServices;
+
+using FileAttributes = System.IO.FileAttributes;
 
 namespace CloudFiles.Troubleshooter.Commands;
 
 internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 {
-	private ImmutableArray<DirectoryInfo> _syncRoots;
-
-	unsafe Task<int> ICommand<PruneCommandSettings>.ExecuteAsync(CommandContext context, PruneCommandSettings settings, CancellationToken cancellationToken)
+	Task<int> ICommand<PruneCommandSettings>.ExecuteAsync(CommandContext context, PruneCommandSettings settings, CancellationToken cancellationToken)
 	{
-		WriteLine("Unregistering sync roots:");
-		foreach (var item in _syncRoots)
-		{
-			Write("- ");
-			WriteLine(item.FullName);
-		}
-
-		if (settings.Confirm && !Confirm("Continue unregistering Sync Roots from Filesystem"))
+		if (settings.Confirm && Confirm($"About to recursively, permanently, and irrevocably delete everything in \"{settings.Path}\"."))
 		{
 			return Task.FromResult(0);
 		}
 
-		foreach (var path in _syncRoots)
+		DirectorySecurity security = new();
+		security.SetAccessRuleProtection(false, true);
+
+		GCHandle nameHandle = GCHandle.Alloc("Cloudfiles Troubleshooter", GCHandleType.Pinned);
+		GCHandle versionHandle = GCHandle.Alloc("1.0.0.0", GCHandleType.Pinned);
+		try
 		{
-			if (!path.Exists)
+			RunPrune(settings.Path, settings.Path);
+		}
+		catch (Exception e)
+		{
+			return Task.FromException<int>(e);
+		}
+
+		return Task.FromResult(0);
+
+		unsafe void RunPrune(string parent, string path)
+		{
+			WriteLine($"Pruning \"{path}\"");
+			if (IsSyncRoot(path, out var states))
 			{
-				WriteLine($"Skipping non-existent \"{path.FullName}\"");
-				continue;
+				WriteLine($"Found sync-root flag. Cleaning dirty-flag.");
+				if (CfConnectSyncRoot(
+					path,
+					NoneCallbackRegistration,
+					null,
+					CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE,
+					out var key) is
+					{
+						Failed: true,
+						Value: { } connectErrorCode
+					})
+				{
+					WriteException(new Exception($"CloudFiles connect attempt to \"{path}\" failed", Marshal.GetExceptionForHR(connectErrorCode)));
+				}
+				else
+				{
+					_ = CfDisconnectSyncRoot(key);
+				}
 			}
 
-			if (CfConnectSyncRoot(
-				path.FullName,
-				NoneCallbackRegistration,
-				null,
-				CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE,
-				out var key) is
-				{
-					Failed: true,
-					Value: { } connectErrorCode
-				})
-			{
-				WriteException(new Exception($"CloudFiles connect attempt to \"{path.FullName}\" failed", Marshal.GetExceptionForHR(connectErrorCode)));
-				continue;
-			}
-			else try
-				{
-					MarkupLineInterpolated($"[yellow]{WhatIf(settings.WhatIf)}[/]Begin recursively resetting ACLs on \"{path.FullName}\"");
-					if (settings.Confirm && !Confirm("Continue?", false))
-					{
-						continue;
-					}
-
-					ResetAcls(path, settings);
-
-					using var syncRootHandle = CreateFile(
-						lpFileName: PathInternal.EnsureExtendedPrefixIfNeeded(path.FullName),
-						dwDesiredAccess: (uint)FILE_ACCESS_RIGHTS.WRITE_DAC,
-						dwShareMode: (FILE_SHARE_MODE)7,
-						lpSecurityAttributes: null,
-						dwCreationDisposition: FILE_CREATION_DISPOSITION.OPEN_EXISTING,
-						dwFlagsAndAttributes: FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS,
-						hTemplateFile: null);
-					if (!syncRootHandle.IsInvalid)
-					{
-						// Force mark SyncRoot in Sync & disable on demand population
-						// In case a previous placeholder fetch didn't succeed successfully.
-						MarkupLineInterpolated($"[yellow]{WhatIf(settings.WhatIf)}[/]Marking Sync Root \"{path.FullName}\" as InSync and disabling OnDemand population.");
-						if (settings.Confirm && !Confirm("Continue changing Sync Root Flags", false))
-						{
-							continue;
-						}
-						else if (!settings.WhatIf)
-						{
-							if (CfUpdatePlaceholder(
-								syncRootHandle,
-								null,
-								default,
-								default,
-								CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION) is
-								{
-									Failed: true,
-									Value: { } updateError
-								})
-							{
-								MarkupLineInterpolated($"[red]Failure updating placeholder[/]: {Marshal.GetExceptionForHR(updateError)}");
-							}
-						}
-					}
-					else
-					{
-						MarkupLineInterpolated($"[red]Failure opening sync root with DAC access[/]: {Marshal.GetExceptionForHR(Marshal.GetHRForLastWin32Error())}");
-					}
-				}
-				finally
-				{
-					CfDisconnectSyncRoot(key);
-				}
-
-			MarkupLineInterpolated($"[yellow]{WhatIf(settings.WhatIf)}[/]Unregistering \"{path.FullName}\"");
 			try
 			{
-				var storageFolder = StorageFolder.GetFolderFromPathAsync(path.FullName).GetAwaiter().GetResult();
-				if (StorageProviderSyncRootManager.GetSyncRootInformationForFolder(storageFolder) is { } syncRootInfo)
-				{
-					MarkupLineInterpolated($"[yellow]{WhatIf(settings.WhatIf)}[/]Unregistering Sync Root \"{syncRootInfo.DisplayNameResource}\" from Storage Provider Sync Root Manager (Explorer Shell)");
-					if (settings.Confirm && !Confirm("Continue removing Shell Namespace", false))
+				WriteLine($"Restoring default ACLs.");
+				security.Persist(path, AccessControlSections.Access);
+			}
+			catch (Exception e)
+			{
+				WriteException(e);
+			}
+
+			try
+			{
+				WriteLine($"Stripping Read-Only flag.");
+				File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+			}
+			catch (Exception e)
+			{
+				WriteException(e);
+			}
+
+			if (states != CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_NO_STATES)
+			{
+				CF_SYNC_ROOT_BASIC_INFO info;
+				if (CfGetSyncRootInfoByPath(path, CF_SYNC_ROOT_INFO_CLASS.CF_SYNC_ROOT_INFO_BASIC, &info, (uint)Marshal.SizeOf(info)) is
 					{
-						continue;
+						Failed: true,
+						Value: { } syncRootInfoErrorCode
+					})
+				{
+					WriteLine($"Path is not part of Sync Root, temporarily creating one.");
+					if (CfRegisterSyncRoot(parent, new()
+					{
+						StructSize = (uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),
+						ProviderId = Guid.Empty,
+						ProviderName = (char*)nameHandle.AddrOfPinnedObject(),
+						ProviderVersion = (char*)versionHandle.AddrOfPinnedObject()
+					}, new()
+					{
+						StructSize = (uint)Marshal.SizeOf<CF_SYNC_POLICIES>(),
+						HardLink = CF_HARDLINK_POLICY.CF_HARDLINK_POLICY_NONE,
+						Hydration =
+						{
+							Primary = CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
+							Modifier = CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_NONE
+						},
+						Population =
+						{
+							Primary = CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL,
+							Modifier = CF_POPULATION_POLICY_MODIFIER.CF_POPULATION_POLICY_MODIFIER_NONE
+						},
+						InSync = CF_INSYNC_POLICY.CF_INSYNC_POLICY_TRACK_ALL,
+						PlaceholderManagement = CF_PLACEHOLDER_MANAGEMENT_POLICY.CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT
+
+					}, CF_REGISTER_FLAGS.CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT) is
+						{
+							Failed: true,
+							Value: { } registerErrorCode
+						})
+					{
+						WriteException(new Exception($"Failed registering parent \"{parent}\" for \"{path}\" as sync-root.", Marshal.GetExceptionForHR(registerErrorCode)));
 					}
-					else if (!settings.WhatIf)
+				}
+
+				using var file = CreateFile(
+					path,
+					(uint)FILE_ACCESS_RIGHTS.WRITE_DAC,
+					(FILE_SHARE_MODE)7,
+					null,
+					FILE_CREATION_DISPOSITION.OPEN_EXISTING,
+					FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS,
+					null);
+				if (file.IsInvalid)
+				{
+					WriteException(new Exception($"Can't open file \"{path}\" for update placeholder operation.", Marshal.GetExceptionForHR(Marshal.GetHRForLastWin32Error())));
+				}
+				else if (CfUpdatePlaceholder(
+					file,
+					default,
+					default,
+					default,
+					CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION) is
+				{
+					Failed: true,
+					Value: { } updatePlaceholderErrorCode
+				})
+				{
+					WriteException(new Exception($"Failed disabling ondemand population and marking in-sync for placeholder \"{path}\" ", Marshal.GetExceptionForHR(updatePlaceholderErrorCode)));
+				}
+			}
+
+			if (Directory.Exists(path))
+			{
+				try
+				{
+					foreach (var subitem in Directory.EnumerateFileSystemEntries(path))
+					{
+						try
+						{
+							RunPrune(path, subitem);
+						}
+						catch (Exception e)
+						{
+							WriteException(new Exception($"Cleaning \"{subitem}\"", e));
+						}
+					}
+				}
+				catch (Exception e)
+				{
+					WriteException(new Exception($"Cannot list \"{path}\"", e));
+				}
+
+				try
+				{
+					if (StorageProviderSyncRootManager.GetSyncRootInformationForFolder(
+						StorageFolder.GetFolderFromPathAsync(path).GetAwaiter().GetResult()) is { } syncRootInfo)
 					{
 						StorageProviderSyncRootManager.Unregister(syncRootInfo.Id);
 					}
 				}
-			}
-			catch
-			{
-				/* 
-				 * Not registered with StorageProviderSyncRootManager
-				 * Silently ignore.
-				 */
-			}
+				catch { }
 
-			/* TODO Do Registry discovery in UserSyncRoots of HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager */
-
-			MarkupLineInterpolated($"[yellow]{WhatIf(settings.WhatIf)}[/]Unregistering Sync Root \"{path.FullName}\" from Filesystem");
-			if (settings.Confirm && !Confirm("Continue unregistering from filesystem", false))
-			{
-				continue;
+				_ = CfUnregisterSyncRoot(path);
+				Directory.Delete(path, true);
 			}
-			else if (!settings.WhatIf)
+			else
 			{
-				CfUnregisterSyncRoot(path.FullName);
+				File.Delete(path);
 			}
 		}
-
-		return Task.FromResult(0);
 	}
 
 	ValidationResult IAppCommand<PruneCommandSettings>.Validate(CommandContext context, PruneCommandSettings settings)
 	{
-		var syncRootBuilder = ImmutableArray.CreateBuilder<DirectoryInfo>();
-		if (settings.Recurse)
+		if (settings.WhatIf)
 		{
-			Matcher? matcher = null;
-			if (settings.Include.Length > 0)
-			{
-				matcher = new();
-				matcher.AddIncludePatterns(settings.Include);
-			}
-
-			EnumerationOptions syncRootTraversalOptions = new()
-			{
-				RecurseSubdirectories = settings.Recurse,
-			};
-			foreach (var item in settings.SyncRoots)
-			{
-				syncRootBuilder.AddRange(
-					new FileSystemEnumerable<DirectoryInfo>(item, Transform, syncRootTraversalOptions)
-					{
-						ShouldIncludePredicate = ShouldInclude,
-						ShouldRecursePredicate = ShoudRecurse,
-					});
-			}
-
-			bool ShouldInclude(ref FileSystemEntry entry)
-			{
-				return entry.IsDirectory
-					&& (matcher?.Match(entry.RootDirectory.ToString(), entry.ToFullPath()).HasMatches ?? true)
-					&& IsSyncRoot(entry.ToFullPath());
-			}
-		}
-		else foreach (var item in settings.SyncRoots)
-		{
-			if (Directory.Exists(item) && IsSyncRoot(item))
-			{
-				syncRootBuilder.Add(new(item));
-			}
+			return ValidationResult.Error("WhatIf not supported");
 		}
 
-		return (_syncRoots = syncRootBuilder.DrainToImmutable()) is []
-			? ValidationResult.Error("No sync roots specified")
-			: ValidationResult.Success();
-
-		static DirectoryInfo Transform(ref FileSystemEntry entry) => (DirectoryInfo)entry.ToFileSystemInfo();
-
-		bool ShoudRecurse(ref FileSystemEntry entry)
-		{
-			return !IsSyncRoot(entry.ToFullPath());
-		}
-
-		[SkipLocalsInit]
-		static unsafe bool IsSyncRoot(string path)
-		{
-			CF_SYNC_ROOT_BASIC_INFO info;
-			return CfGetSyncRootInfoByPath(
-				FilePath: path,
-				InfoClass: CF_SYNC_ROOT_INFO_CLASS.CF_SYNC_ROOT_INFO_BASIC,
-				InfoBuffer: &info,
-				InfoBufferLength: (uint)Marshal.SizeOf<CF_SYNC_ROOT_BASIC_INFO>(),
-				ReturnedLength: out _).Succeeded;
-		}
+		return ValidationResult.Success();
 	}
 
-	private static void ResetAcls(DirectoryInfo? directory, PruneCommandSettings settings)
+	private static bool IsSyncRoot(string path, out CF_PLACEHOLDER_STATE state)
 	{
-		DirectorySecurity security = new();
-		security.SetAccessRuleProtection(false, true);
+		var (attributes, reparseTag) = GetFileAttributesReparseTag(path);
+		return ((state = CfGetPlaceholderStateFromAttributeTag(attributes, reparseTag)) & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_SYNC_ROOT) != 0;
+	}
 
-		LinkedList<DirectoryInfo> directories = [];
-		while (directory != null)
+	private static (uint Attributes, uint ReparseTag) GetFileAttributesReparseTag(string path)
+	{
+		if (!GetFileInformationByName(
+			PathInternal.EnsureExtendedPrefixIfNeeded(path),
+			FILE_INFO_BY_NAME_CLASS.FileStatByNameInfo,
+			out FILE_STAT_INFORMATION info))
 		{
-			try
-			{
-				MarkupLineInterpolated($"[yellow]{WhatIf(settings.WhatIf)}[/]Reset Access-ACLs of \"{directory.FullName}\"");
-				if (settings.Confirm && !Confirm("Continue with this folder?", false))
-				{
-					continue;
-				}
-				else if (!settings.WhatIf)
-				{
-					directory.SetAccessControl(security, AccessControlSections.Access);
-				}
-			}
-			catch { }
-
-			try
-			{
-				foreach (var item in directory.EnumerateFileSystemInfos())
-				{
-					if (item is DirectoryInfo subdir)
-					{
-						directories.AddLast(subdir);
-					}
-					else
-					{
-						try
-						{
-							MarkupLineInterpolated($"[yellow]{WhatIf(settings.WhatIf)}[/]Reset Access-ACLs of \"{item.FullName}\"");
-							if (settings.Confirm && !Confirm("Continue with this file?", false))
-							{
-								continue;
-							}
-							else if (!settings.WhatIf)
-							{
-								item.SetAccessControl(security, AccessControlSections.Access);
-							}
-						}
-						catch { }
-					}
-				}
-			}
-			catch { }
-
-			if ((directory = directories.First?.Value) is not null)
-			{
-				directories.RemoveFirst();
-			}
+			return default;
 		}
+
+		return (info.FileAttributes, info.ReparseTag);
 	}
 
 	private class PruneCommandSettings : AppCommandSettings
 	{
-		[CommandArgument(0, "<SyncRoots>")]
-		public required string[] SyncRoots { get; init; } = [];
-
-		[CommandOption("-i|--include <VALUES>")]
-		public required string[] Include { get; init; } = [];
-
-		[CommandOption("--recurse")]
-		public bool Recurse { get; init; }
-
-		public override ValidationResult Validate()
-		{
-			return Recurse || Include.Length == 0
-				? base.Validate()
-				: ValidationResult.Error("Include-filter cannot be used without Recurse.");
-		}
+		[CommandArgument(0, "<Path>")]
+		public required string Path { get; init; }
 	}
 }

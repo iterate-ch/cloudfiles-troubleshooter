@@ -1,10 +1,6 @@
 CF_SYNC_ROOT_BASIC_INFO
-CF_SYNC_ROOT_PROVIDER_INFO
-CF_SYNC_ROOT_STANDARD_INFO 
-CfConnectSyncRoot
-CfDisconnectSyncRoot
-CfGetSyncRootInfoByPath
-CfUnregisterSyncRoot
-CfUpdatePlaceholder
+CldApi.*
 CreateFile
 FILE_ACCESS_RIGHTS
+GetFileInformationByName
+Windows.Win32.System.SystemServices.FILE_STAT_INFORMATION

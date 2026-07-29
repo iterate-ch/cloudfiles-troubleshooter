@@ -20,7 +20,7 @@ internal class Program
 			config.AddCommand<CleanCommand>("clean")
 				.WithDescription("Cleans Explorer-registered SyncRoots from the system.");
 			config.AddCommand<PruneCommand>("prune")
-				.WithDescription("Cleans a cloudfiles sync root from the filesystem");
+				.WithDescription("Recursively cleans a directory from stale placeholder files or sync roots.");
 #if DEBUG
 			config.PropagateExceptions();
 #endif
