@@ -46,7 +46,7 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 			{
 				WriteLine($"Found sync-root flag. Cleaning dirty-flag.");
 				if (CfConnectSyncRoot(
-					path,
+					PathInternal.EnsureExtendedPrefixIfNeeded(path),
 					NoneCallbackRegistration,
 					null,
 					CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE,
@@ -87,37 +87,40 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 			if (states != CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_NO_STATES)
 			{
 				CF_SYNC_ROOT_BASIC_INFO info;
-				if (CfGetSyncRootInfoByPath(path, CF_SYNC_ROOT_INFO_CLASS.CF_SYNC_ROOT_INFO_BASIC, &info, (uint)Marshal.SizeOf(info)) is
+				if (CfGetSyncRootInfoByPath(PathInternal.EnsureExtendedPrefixIfNeeded(path), CF_SYNC_ROOT_INFO_CLASS.CF_SYNC_ROOT_INFO_BASIC, &info, (uint)Marshal.SizeOf(info)) is
 					{
 						Failed: true,
 						Value: { } syncRootInfoErrorCode
 					})
 				{
 					WriteLine($"Path is not part of Sync Root, temporarily creating one.");
-					if (CfRegisterSyncRoot(parent, new()
-					{
-						StructSize = (uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),
-						ProviderId = Guid.Empty,
-						ProviderName = (char*)nameHandle.AddrOfPinnedObject(),
-						ProviderVersion = (char*)versionHandle.AddrOfPinnedObject()
-					}, new()
-					{
-						StructSize = (uint)Marshal.SizeOf<CF_SYNC_POLICIES>(),
-						HardLink = CF_HARDLINK_POLICY.CF_HARDLINK_POLICY_NONE,
-						Hydration =
+					if (CfRegisterSyncRoot(
+						PathInternal.EnsureExtendedPrefixIfNeeded(parent),
+						new()
 						{
-							Primary = CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
-							Modifier = CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_NONE
+							StructSize = (uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),
+							ProviderId = Guid.Empty,
+							ProviderName = (char*)nameHandle.AddrOfPinnedObject(),
+							ProviderVersion = (char*)versionHandle.AddrOfPinnedObject()
 						},
-						Population =
+						new()
 						{
-							Primary = CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL,
-							Modifier = CF_POPULATION_POLICY_MODIFIER.CF_POPULATION_POLICY_MODIFIER_NONE
+							StructSize = (uint)Marshal.SizeOf<CF_SYNC_POLICIES>(),
+							HardLink = CF_HARDLINK_POLICY.CF_HARDLINK_POLICY_NONE,
+							Hydration =
+							{
+								Primary = CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
+								Modifier = CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_NONE
+							},
+							Population =
+							{
+								Primary = CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL,
+								Modifier = CF_POPULATION_POLICY_MODIFIER.CF_POPULATION_POLICY_MODIFIER_NONE
+							},
+							InSync = CF_INSYNC_POLICY.CF_INSYNC_POLICY_TRACK_ALL,
+							PlaceholderManagement = CF_PLACEHOLDER_MANAGEMENT_POLICY.CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT
 						},
-						InSync = CF_INSYNC_POLICY.CF_INSYNC_POLICY_TRACK_ALL,
-						PlaceholderManagement = CF_PLACEHOLDER_MANAGEMENT_POLICY.CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT
-
-					}, CF_REGISTER_FLAGS.CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT) is
+						CF_REGISTER_FLAGS.CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT) is
 						{
 							Failed: true,
 							Value: { } registerErrorCode
@@ -128,7 +131,7 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 				}
 
 				using var file = CreateFile(
-					path,
+					PathInternal.EnsureExtendedPrefixIfNeeded(path),
 					(uint)FILE_ACCESS_RIGHTS.WRITE_DAC,
 					(FILE_SHARE_MODE)7,
 					null,
@@ -185,7 +188,7 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 				}
 				catch { }
 
-				_ = CfUnregisterSyncRoot(path);
+				_ = CfUnregisterSyncRoot(PathInternal.EnsureExtendedPrefixIfNeeded(path));
 				Directory.Delete(path, true);
 			}
 			else
