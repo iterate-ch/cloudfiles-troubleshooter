@@ -30,7 +30,8 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 		GCHandle versionHandle = GCHandle.Alloc("1.0.0.0", GCHandleType.Pinned);
 		try
 		{
-			RunPrune(settings.Path, settings.Path);
+			var fullPath = Path.GetFullPath(settings.Path);
+			RunPrune(fullPath, fullPath);
 		}
 		catch (Exception e)
 		{
