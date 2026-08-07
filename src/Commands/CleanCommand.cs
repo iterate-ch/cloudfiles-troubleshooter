@@ -1,4 +1,5 @@
 ﻿using System.Collections.Immutable;
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -208,6 +209,12 @@ internal class CleanCommand : IAppCommand<CleanCommand.CleanCommandSettings>
 			matcher.AddInclude(item);
 		}
 
+		Uri? root = null;
+		if (settings.Root is { } restrictRoot)
+		{
+			root = new($"{restrictRoot}\\", UriKind.Absolute);
+		}
+
 		string sid;
 		using (var identity = WindowsIdentity.GetCurrent())
 		{
@@ -255,7 +262,7 @@ internal class CleanCommand : IAppCommand<CleanCommand.CleanCommandSettings>
 				}
 
 				var isCurrentUser = sid.Equals(userSyncRootKey);
-				var removing = isCurrentUser && matcher.Match(displayName).HasMatches;
+				var removing = isCurrentUser && matcher.Match(displayName).HasMatches && root?.IsBaseOf(new Uri(userSyncRoot, UriKind.Absolute)) != false;
 				SyncRootInfo syncRoot = new(item, displayName, userSyncRoot, sid, isCurrentUser, removing);
 				syncRootNamespace.SyncRoots.Add(syncRoot);
 				(CollectionsMarshal.GetValueRefOrAddDefault(
@@ -297,7 +304,10 @@ internal class CleanCommand : IAppCommand<CleanCommand.CleanCommandSettings>
 
 	private class CleanCommandSettings : AppCommandSettings
 	{
-		[CommandArgument(0, "<SyncRoots>")]
+		[CommandOption("--root <Root>"), Description("Restrict discovered SyncRoots to children of this location.")]
+		public string? Root { get; init; }
+
+		[CommandArgument(0, "[SyncRoots]")]
 		public required string[] SyncRoots { get; init; }
 	}
 
