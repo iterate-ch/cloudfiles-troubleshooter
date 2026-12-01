@@ -1,0 +1,126 @@
+name: 'Cloud Files Troubleshooter'
+description: 'Removes stale Cloud Files sync roots and placeholders left behind below a directory, e.g. by killed test runs.'
+author: 'iterate GmbH'
+
+inputs:
+  path:
+    description: >-
+      Directory to clean up. Sync roots of the current user registered below this directory are unregistered
+      ("clean --root"), and every directory named like the "prune" input below it is pruned ("prune").
+    required: true
+  prune:
+    description: 'Name of the directories below "path" to prune recursively. Empty to skip pruning.'
+    required: false
+    default: 'SyncRoots'
+  sync-roots:
+    description: 'Glob pattern matched against the display name of the sync roots to unregister.'
+    required: false
+    default: '**/*'
+  version:
+    description: 'Release tag of the troubleshooter to download. Defaults to the tag the action is referenced with.'
+    required: false
+    default: ''
+  fail-on-error:
+    description: 'Fail the step if the cleanup reports errors. Otherwise errors are reported as warnings.'
+    required: false
+    default: 'false'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Clean up Cloud Files sync roots
+      if: runner.os == 'Windows'
+      shell: powershell
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_PRUNE: ${{ inputs.prune }}
+        INPUT_SYNC_ROOTS: ${{ inputs.sync-roots }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+
+        $version = $env:INPUT_VERSION
+        if (-not $version) { $version = $env:ACTION_REF }
+        if ($version -notmatch '^v\d+(\.\d+)*$') {
+          throw "Cannot determine troubleshooter release from '$version'. Reference the action by release tag or set the 'version' input."
+        }
+        $arch = switch ($env:RUNNER_ARCH) {
+          'X64' { 'x64' }
+          'ARM64' { 'arm64' }
+          default { throw "Unsupported runner architecture '$env:RUNNER_ARCH'." }
+        }
+
+        # Download once per version and architecture into the runner tool cache.
+        $toolDir = Join-Path $env:RUNNER_TOOL_CACHE "cloudfiles-troubleshooter\$version\$arch"
+        $exe = Join-Path $toolDir 'cloudfiles-troubleshooter.exe'
+        if (-not (Test-Path $exe)) {
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $url = "https://github.com/iterate-ch/cloudfiles-troubleshooter/releases/download/$version/cloudfiles-troubleshooter.win-$arch.zip"
+          $staging = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString())
+          $zip = "$staging.zip"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $staging
+          New-Item -ItemType Directory -Force -Path (Split-Path $toolDir) | Out-Null
+          try {
+            Move-Item -Path $staging -Destination $toolDir
+          } catch {
+            # Another runner on this machine populated the cache concurrently.
+            if (-not (Test-Path $exe)) { throw }
+            Remove-Item -Recurse -Force $staging
+          }
+          Remove-Item -Force $zip
+        }
+
+        $root = [IO.Path]::GetFullPath($env:INPUT_PATH).TrimEnd('\')
+        $errors = @()
+
+        # Prune directories holding sync roots. Do not descend into placeholders (reparse points) while searching,
+        # enumerating them would ask the (dead) sync provider to populate them.
+        if ($env:INPUT_PRUNE -and (Test-Path -LiteralPath $root -PathType Container)) {
+          $found = @()
+          $queue = New-Object System.Collections.Generic.Queue[IO.DirectoryInfo]
+          $queue.Enqueue((New-Object IO.DirectoryInfo $root))
+          while ($queue.Count -gt 0) {
+            $directory = $queue.Dequeue()
+            try {
+              $children = $directory.GetDirectories()
+            } catch {
+              Write-Host "Skipping $($directory.FullName): $($_.Exception.Message)"
+              continue
+            }
+            foreach ($child in $children) {
+              if ($child.Name -eq $env:INPUT_PRUNE) {
+                $found += $child.FullName
+              } elseif (-not ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $queue.Enqueue($child)
+              }
+            }
+          }
+          foreach ($directory in $found) {
+            Write-Host "::group::prune $directory"
+            & $exe prune $directory
+            $exit = $LASTEXITCODE
+            Write-Host '::endgroup::'
+            if ($exit -ne 0) { $errors += "prune '$directory' exited with $exit" }
+            if (Test-Path -LiteralPath $directory) { $errors += "'$directory' still exists after prune" }
+          }
+          if (-not $found) { Write-Host "No '$env:INPUT_PRUNE' directories below $root" }
+        }
+
+        # Unregister remaining sync roots below the directory, including those whose folders are already gone.
+        Write-Host "::group::clean $env:INPUT_SYNC_ROOTS --root $root"
+        & $exe clean $env:INPUT_SYNC_ROOTS --root $root
+        $exit = $LASTEXITCODE
+        Write-Host '::endgroup::'
+        # The clean command fails validation when no sync root matched, which is the expected case.
+        if ($exit -ne 0) { Write-Host "No sync roots registered below $root (exit code $exit)" }
+
+        foreach ($message in $errors) {
+          if ($env:INPUT_FAIL_ON_ERROR -eq 'true') { Write-Host "::error::$message" } else { Write-Host "::warning::$message" }
+        }
+        if ($errors -and $env:INPUT_FAIL_ON_ERROR -eq 'true') { exit 1 }
+        exit 0
