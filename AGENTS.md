@@ -12,7 +12,9 @@ left behind by a crashed or killed sync provider — primarily Mountain Duck's `
 
 ## Build and run
 
-- Requires the .NET 10 SDK (`global.json`, `rollForward: latestMajor`). Target framework is
+- Requires a .NET 10 SDK (`global.json`, `rollForward: latestFeature`: newest installed 10.0.x, never 11). CsWin32's
+  generated overloads differ between SDK versions — call the raw pointer signatures of generated P/Invokes rather than
+  convenience overloads (e.g. `out T`) that may not be generated on CI. Target framework is
   `net10.0-windows10.0.26100.0`, minimum OS 10.0.17763, so it only runs on Windows; building on macOS/Linux needs
   `-p:EnableWindowsTargeting=true` and is not part of any workflow.
 - Build: `dotnet build`
