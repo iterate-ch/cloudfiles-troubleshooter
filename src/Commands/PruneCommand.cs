@@ -215,14 +215,19 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 		return ((state = CfGetPlaceholderStateFromAttributeTag(attributes, reparseTag)) & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_SYNC_ROOT) != 0;
 	}
 
-	private static (uint Attributes, uint ReparseTag) GetFileAttributesReparseTag(string path)
+	private static unsafe (uint Attributes, uint ReparseTag) GetFileAttributesReparseTag(string path)
 	{
-		if (!GetFileInformationByName(
-			PathInternal.EnsureExtendedPrefixIfNeeded(path),
-			FILE_INFO_BY_NAME_CLASS.FileStatByNameInfo,
-			out FILE_STAT_INFORMATION info))
+		FILE_STAT_INFORMATION info;
+		fixed (char* fileName = PathInternal.EnsureExtendedPrefixIfNeeded(path))
 		{
-			return default;
+			if (!GetFileInformationByName(
+				fileName,
+				FILE_INFO_BY_NAME_CLASS.FileStatByNameInfo,
+				&info,
+				(uint)sizeof(FILE_STAT_INFORMATION)))
+			{
+				return default;
+			}
 		}
 
 		return (info.FileAttributes, info.ReparseTag);
