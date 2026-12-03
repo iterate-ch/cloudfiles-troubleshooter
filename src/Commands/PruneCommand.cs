@@ -16,11 +16,21 @@ namespace CloudFiles.Troubleshooter.Commands;
 
 internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 {
+	// Not part of the Win32 metadata, see RtlSetProcessPlaceholderCompatibilityMode
+	private const sbyte PHCM_EXPOSE_PLACEHOLDERS = 2;
+
 	Task<int> ICommand<PruneCommandSettings>.ExecuteAsync(CommandContext context, PruneCommandSettings settings, CancellationToken cancellationToken)
 	{
 		if (settings.Confirm && Confirm($"About to recursively, permanently, and irrevocably delete everything in \"{settings.Path}\"."))
 		{
 			return Task.FromResult(0);
+		}
+
+		// Processes disguise placeholders by default: a placeholder of a sync root without a connected provider then reports
+		// neither the reparse point nor the cloud reparse tag, and is never detected.
+		if (Windows.Wdk.PInvoke.RtlSetProcessPlaceholderCompatibilityMode(new(PHCM_EXPOSE_PLACEHOLDERS)) < 0)
+		{
+			WriteLine("Cannot expose placeholders to this process, stale placeholders may not be detected.");
 		}
 
 		DirectorySecurity security = new();
@@ -42,47 +52,40 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 
 		unsafe void RunPrune(string parent, string path)
 		{
+			if (!Path.Exists(path))
+			{
+				// Deleted while reverting the placeholders of an unregistered sync root, see below
+				return;
+			}
+
 			WriteLine($"Pruning \"{path}\"");
+			WriteLine($"Restoring default ACLs and stripping Read-Only flag.");
+			Unprotect(path, false);
+
 			if (IsSyncRoot(path, out var states))
 			{
 				WriteLine($"Found sync-root flag. Cleaning dirty-flag.");
-				if (CfConnectSyncRoot(
-					PathInternal.EnsureExtendedPrefixIfNeeded(path),
-					NoneCallbackRegistration,
-					null,
-					CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE,
-					out var key) is
+				ConnectAndDisconnect(path);
+			}
+			else if (states != CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_NO_STATES
+				&& GetPlaceholderState(parent) == CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_NO_STATES)
+			{
+				// A placeholder in a plain folder: the folder was a sync root, unregistered after its provider was killed.
+				// Deleting fails with "provider not running" / "provider exited unexpectedly" until a provider connects
+				// again. Register and connect once, unregistering then reverts the placeholders and deletes the dehydrated
+				// ones. A placeholder with a read-only ACL is not reverted, and its ACL can only be reset while connected.
+				WriteLine($"Placeholder of unregistered sync root \"{parent}\", reconnecting it.");
+				if (RegisterSyncRoot(parent, CF_REGISTER_FLAGS.CF_REGISTER_FLAG_NONE))
+				{
+					ConnectAndDisconnect(parent, () => Unprotect(parent, true));
+					_ = CfUnregisterSyncRoot(PathInternal.EnsureExtendedPrefixIfNeeded(parent));
+					if (!Path.Exists(path))
 					{
-						Failed: true,
-						Value: { } connectErrorCode
-					})
-				{
-					WriteException(new Exception($"CloudFiles connect attempt to \"{path}\" failed", Marshal.GetExceptionForHR(connectErrorCode)));
-				}
-				else
-				{
-					_ = CfDisconnectSyncRoot(key);
-				}
-			}
+						return;
+					}
 
-			try
-			{
-				WriteLine($"Restoring default ACLs.");
-				security.Persist(path, AccessControlSections.Access);
-			}
-			catch (Exception e)
-			{
-				WriteException(e);
-			}
-
-			try
-			{
-				WriteLine($"Stripping Read-Only flag.");
-				File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
-			}
-			catch (Exception e)
-			{
-				WriteException(e);
+					states = GetPlaceholderState(path);
+				}
 			}
 
 			if (states != CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_NO_STATES)
@@ -95,40 +98,7 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 					})
 				{
 					WriteLine($"Path is not part of Sync Root, temporarily creating one.");
-					if (CfRegisterSyncRoot(
-						PathInternal.EnsureExtendedPrefixIfNeeded(parent),
-						new()
-						{
-							StructSize = (uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),
-							ProviderId = Guid.Empty,
-							ProviderName = (char*)nameHandle.AddrOfPinnedObject(),
-							ProviderVersion = (char*)versionHandle.AddrOfPinnedObject()
-						},
-						new()
-						{
-							StructSize = (uint)Marshal.SizeOf<CF_SYNC_POLICIES>(),
-							HardLink = CF_HARDLINK_POLICY.CF_HARDLINK_POLICY_NONE,
-							Hydration =
-							{
-								Primary = CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
-								Modifier = CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_NONE
-							},
-							Population =
-							{
-								Primary = CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL,
-								Modifier = CF_POPULATION_POLICY_MODIFIER.CF_POPULATION_POLICY_MODIFIER_NONE
-							},
-							InSync = CF_INSYNC_POLICY.CF_INSYNC_POLICY_TRACK_ALL,
-							PlaceholderManagement = CF_PLACEHOLDER_MANAGEMENT_POLICY.CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT
-						},
-						CF_REGISTER_FLAGS.CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT) is
-						{
-							Failed: true,
-							Value: { } registerErrorCode
-						})
-					{
-						WriteException(new Exception($"Failed registering parent \"{parent}\" for \"{path}\" as sync-root.", Marshal.GetExceptionForHR(registerErrorCode)));
-					}
+					_ = RegisterSyncRoot(parent, CF_REGISTER_FLAGS.CF_REGISTER_FLAG_UPDATE);
 				}
 
 				using var file = CreateFile(
@@ -197,6 +167,97 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 				File.Delete(path);
 			}
 		}
+
+		void Unprotect(string path, bool recurse)
+		{
+			try
+			{
+				security.Persist(path, AccessControlSections.Access);
+			}
+			catch (Exception e)
+			{
+				WriteException(e);
+			}
+
+			try
+			{
+				File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+				if (recurse && Directory.Exists(path))
+				{
+					foreach (var subitem in Directory.EnumerateFileSystemEntries(path))
+					{
+						Unprotect(subitem, true);
+					}
+				}
+			}
+			catch (Exception e)
+			{
+				WriteException(e);
+			}
+		}
+
+		unsafe void ConnectAndDisconnect(string path, Action? whileConnected = null)
+		{
+			if (CfConnectSyncRoot(
+				PathInternal.EnsureExtendedPrefixIfNeeded(path),
+				NoneCallbackRegistration,
+				null,
+				CF_CONNECT_FLAGS.CF_CONNECT_FLAG_NONE,
+				out var key) is
+				{
+					Failed: true,
+					Value: { } connectErrorCode
+				})
+			{
+				WriteException(new Exception($"CloudFiles connect attempt to \"{path}\" failed", Marshal.GetExceptionForHR(connectErrorCode)));
+			}
+			else
+			{
+				whileConnected?.Invoke();
+				_ = CfDisconnectSyncRoot(key);
+			}
+		}
+
+		unsafe bool RegisterSyncRoot(string path, CF_REGISTER_FLAGS flags)
+		{
+			if (CfRegisterSyncRoot(
+				PathInternal.EnsureExtendedPrefixIfNeeded(path),
+				new()
+				{
+					StructSize = (uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),
+					ProviderId = Guid.Empty,
+					ProviderName = (char*)nameHandle.AddrOfPinnedObject(),
+					ProviderVersion = (char*)versionHandle.AddrOfPinnedObject()
+				},
+				new()
+				{
+					StructSize = (uint)Marshal.SizeOf<CF_SYNC_POLICIES>(),
+					HardLink = CF_HARDLINK_POLICY.CF_HARDLINK_POLICY_NONE,
+					Hydration =
+					{
+						Primary = CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
+						Modifier = CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_NONE
+					},
+					Population =
+					{
+						Primary = CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL,
+						Modifier = CF_POPULATION_POLICY_MODIFIER.CF_POPULATION_POLICY_MODIFIER_NONE
+					},
+					InSync = CF_INSYNC_POLICY.CF_INSYNC_POLICY_TRACK_ALL,
+					PlaceholderManagement = CF_PLACEHOLDER_MANAGEMENT_POLICY.CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT
+				},
+				flags | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT | CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT) is
+				{
+					Failed: true,
+					Value: { } registerErrorCode
+				})
+			{
+				WriteException(new Exception($"Failed registering \"{path}\" as sync-root.", Marshal.GetExceptionForHR(registerErrorCode)));
+				return false;
+			}
+
+			return true;
+		}
 	}
 
 	ValidationResult IAppCommand<PruneCommandSettings>.Validate(CommandContext context, PruneCommandSettings settings)
@@ -211,8 +272,13 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 
 	private static bool IsSyncRoot(string path, out CF_PLACEHOLDER_STATE state)
 	{
+		return ((state = GetPlaceholderState(path)) & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_SYNC_ROOT) != 0;
+	}
+
+	private static CF_PLACEHOLDER_STATE GetPlaceholderState(string path)
+	{
 		var (attributes, reparseTag) = GetFileAttributesReparseTag(path);
-		return ((state = CfGetPlaceholderStateFromAttributeTag(attributes, reparseTag)) & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_SYNC_ROOT) != 0;
+		return CfGetPlaceholderStateFromAttributeTag(attributes, reparseTag);
 	}
 
 	private static unsafe (uint Attributes, uint ReparseTag) GetFileAttributesReparseTag(string path)
@@ -226,6 +292,7 @@ internal class PruneCommand : IAppCommand<PruneCommand.PruneCommandSettings>
 				&info,
 				(uint)sizeof(FILE_STAT_INFORMATION)))
 			{
+				WriteException(new Exception($"Cannot determine placeholder state of \"{path}\".", Marshal.GetExceptionForHR(Marshal.GetHRForLastWin32Error())));
 				return default;
 			}
 		}
