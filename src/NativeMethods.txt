@@ -4,3 +4,4 @@ CreateFile
 FILE_ACCESS_RIGHTS
 GetFileInformationByName
 Windows.Win32.System.SystemServices.FILE_STAT_INFORMATION
+RtlSetProcessPlaceholderCompatibilityMode
